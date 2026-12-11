@@ -2260,18 +2260,31 @@ static void screen_to_canvas(PaintApp *a, SDL_Rect vp, float sx, float sy, int *
     *cy = (int)floorf(a->view_y + (sy - (float)vp.y) / a->scale);
 }
 
+/* Screen rect of the drawable canvas (image), as opposed to the gray workspace. */
+static SDL_Rect canvas_screen_rect(PaintApp *a, SDL_Rect vp)
+{
+    float dx, dy;
+    canvas_to_screen(a, vp, 0.0f, 0.0f, &dx, &dy);
+    SDL_Rect r = {
+        (int)floorf(dx), (int)floorf(dy),
+        (int)ceilf((float)a->cw * a->scale), (int)ceilf((float)a->ch * a->scale)
+    };
+    return r;
+}
+
 static void get_handles(PaintApp *a, SDL_Rect vp, SDL_Rect cr, SDL_FPoint out[8])
 {
     float xs[3] = { (float)cr.x, (float)(cr.x + cr.w / 2), (float)(cr.x + cr.w) };
     float ys[3] = { (float)cr.y, (float)(cr.y + cr.h / 2), (float)(cr.y + cr.h) };
     int order[8][2] = { {0,0}, {1,0}, {2,0}, {2,1}, {2,2}, {1,2}, {0,2}, {0,1} };
+    SDL_Rect cb = canvas_screen_rect(a, vp);
     for (int i = 0; i < 8; i++) {
         float sx, sy;
         canvas_to_screen(a, vp, xs[order[i][0]], ys[order[i][1]], &sx, &sy);
-        /* Only show a handle when its whole 8x8 marker fits in the viewport, so
-         * selection markers never get clipped against the surrounding chrome. */
-        if (sx < (float)vp.x + 4.0f || sx > (float)(vp.x + vp.w) - 4.0f ||
-            sy < (float)vp.y + 4.0f || sy > (float)(vp.y + vp.h) - 4.0f) {
+        /* Handles belong to the drawable canvas only: hide any whose center
+         * falls on the surrounding workspace. */
+        if (sx < (float)cb.x || sx > (float)(cb.x + cb.w) ||
+            sy < (float)cb.y || sy > (float)(cb.y + cb.h)) {
             out[i].x = -100000.0f;
             out[i].y = -100000.0f;
         } else {
@@ -3207,15 +3220,11 @@ static void canvas_render(Widget *w, Gui *g, SDL_Rect clip)
         }
     }
 
+    SDL_Rect cb = canvas_screen_rect(a, vp);
+
     if (a->sel_floating && a->float_tex) {
-        float csx, csy;
-        canvas_to_screen(a, vp, 0, 0, &csx, &csy);
-        SDL_Rect canvas_rect = {
-            (int)floorf(csx), (int)floorf(csy),
-            (int)ceilf((float)a->cw * a->scale), (int)ceilf((float)a->ch * a->scale)
-        };
         SDL_Rect fclip;
-        SDL_GetRectIntersection(&vp, &canvas_rect, &fclip);
+        SDL_GetRectIntersection(&vp, &cb, &fclip);
         SDL_SetRenderClipRect(a->ren, &fclip);
         float sx, sy;
         canvas_to_screen(a, vp, (float)a->float_x, (float)a->float_y, &sx, &sy);
@@ -3243,8 +3252,11 @@ static void canvas_render(Widget *w, Gui *g, SDL_Rect clip)
         }
     }
 
-    /* Keep the selection outline and its handles inside the canvas viewport. */
-    SDL_SetRenderClipRect(a->ren, &vp);
+    /* Keep the selection outline and its handles inside the drawable canvas,
+     * never on the surrounding workspace. */
+    SDL_Rect marker_clip;
+    SDL_GetRectIntersection(&vp, &cb, &marker_clip);
+    SDL_SetRenderClipRect(a->ren, &marker_clip);
 
     if (a->sel_active) {
         if (a->sel_freeform && a->path_n >= 2 && a->path_x && a->path_y) {
@@ -3300,12 +3312,18 @@ static void canvas_render(Widget *w, Gui *g, SDL_Rect clip)
 
     {
         SDL_FPoint h[8];
-        int n = canvas_handles(a, vp, h);
-        draw_handles(g, h, n);
         if (a->sel_active && !gui_get_modal(g) && !gui_get_dialog(g)) {
             get_handles(a, vp, a->sel, h);
             draw_handles(g, h, 8);
         }
+    }
+
+    SDL_SetRenderClipRect(a->ren, &vp);
+
+    {
+        SDL_FPoint h[8];
+        int n = canvas_handles(a, vp, h);
+        draw_handles(g, h, n);
     }
 
     SDL_SetRenderClipRect(a->ren, &clip);
@@ -5588,9 +5606,13 @@ static void update_cursor(PaintApp *a)
     } else if (a->canvas_widget && !gui_get_dialog(g) && !gui_get_modal(g)) {
         SDL_Rect R = a->canvas_widget->base.rect;
         float mx = g->mouse_x, my = g->mouse_y;
-        if (mx >= R.x && mx < R.x + R.w && my >= R.y && my < R.y + R.h) {
-            SDL_Rect vp;
-            scroll_metrics(a, &vp, NULL, NULL);
+        SDL_Rect vp;
+        scroll_metrics(a, &vp, NULL, NULL);
+        SDL_Rect cb = canvas_screen_rect(a, vp);
+        /* Never change the cursor on the workspace covering the canvas. */
+        bool on_canvas = mx >= (float)cb.x && mx < (float)(cb.x + cb.w) &&
+                         my >= (float)cb.y && my < (float)(cb.y + cb.h);
+        if (on_canvas && mx >= R.x && mx < R.x + R.w && my >= R.y && my < R.y + R.h) {
             SDL_FPoint h[8];
             if (a->sel_active) {
                 get_handles(a, vp, a->sel, h);

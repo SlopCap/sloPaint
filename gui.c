@@ -1130,6 +1130,15 @@ static void menu_layout(Widget *w, Gui *g, SDL_Rect r)
     menu_measure(w, g, &cw, &ch);
     m->content_h = ch;
     box_layout(w, g, r);
+    if (m->content_h > r.h) {
+        /* Reserve room for the scrollbar only when the menu actually scrolls. */
+        int right = r.x + r.w - 8;
+        for (int i = 0; i < w->nchildren; i++) {
+            Widget *c = w->children[i];
+            if (c->floating) continue;
+            if (c->rect.x + c->rect.w > right) c->rect.w = right - c->rect.x;
+        }
+    }
     int maxscroll = m->content_h - r.h;
     if (maxscroll < 0) maxscroll = 0;
     if (m->scroll > maxscroll) m->scroll = maxscroll;
@@ -1243,7 +1252,7 @@ Menu *menu_create(Gui *g, const char *name)
     m->base.pad_t = 5;
     m->base.pad_b = 5;
     m->base.pad_l = 5;
-    m->base.pad_r = 14;
+    m->base.pad_r = 5;
     return m;
 }
 
