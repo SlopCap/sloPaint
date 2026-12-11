@@ -71,15 +71,22 @@ static void gui_thick_segment(Gui *g, float x0, float y0, float x1, float y1,
                   x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
 }
 
-static float gui_display_scale(Gui *g)
+static float gui_content_scale(Gui *g);
+
+/* Ratio of window pixels to logical (layout) pixels. Layout uses the window's
+ * coordinate space and the renderer stretches it onto the back buffer, so text
+ * is rasterized at `base * ratio` pixels and drawn at `base` logical units to
+ * land 1:1 on the framebuffer instead of being resampled (which makes small
+ * text look cramped and blurry on HiDPI / fractionally scaled displays). */
+static float gui_font_px_ratio(Gui *g)
 {
     if (!g || !g->window) return 1.0f;
-#ifdef __EMSCRIPTEN__
-    float density = SDL_GetWindowPixelDensity(g->window);
-    if (density > 0.0f) return density;
-#endif
-    float s = SDL_GetWindowDisplayScale(g->window);
-    return s > 0.0f ? s : 1.0f;
+    int pw = 0, ph = 0, sw = 0, sh = 0;
+    SDL_GetWindowSizeInPixels(g->window, &pw, &ph);
+    SDL_GetWindowSize(g->window, &sw, &sh);
+    if (sw < 1) return 1.0f;
+    float ratio = (float)pw / (float)sw;
+    return ratio > 1.0f ? ratio : 1.0f;
 }
 
 static float gui_content_scale(Gui *g)
@@ -92,22 +99,26 @@ static float gui_content_scale(Gui *g)
     return c > 0.0f ? c : 1.0f;
 }
 
+/* Glyphs are rasterized at a whole pixel size: at fractional display scales
+ * (125%, 150%...) a fractional pixel size makes the hinter round each glyph to
+ * a different grid, which shows up as uneven, cramped letter spacing. */
+static float gui_font_raster_size(float base, float fs)
+{
+    float px = roundf(base * fs);
+    return px < 1.0f ? 1.0f : px;
+}
+
 static bool gui_refresh_scale(Gui *g)
 {
     if (!g) return false;
     bool changed = false;
-    float fs = gui_display_scale(g);
-    if (fabsf(fs - g->dpi_scale) > 0.001f) {
-        g->dpi_scale = fs;
-        int ri = (int)ceilf(fs - 0.01f);
-        if (ri < 1) ri = 1;
-        float rs = (float)ri;
-        if (fabsf(rs - g->font_scale) > 0.001f) {
-            g->font_scale = rs;
-            if (g->font) TTF_SetFontSize(g->font, g->base_font_size * rs);
-            if (g->font_bold) TTF_SetFontSize(g->font_bold, g->base_font_bold_size * rs);
-            if (g->font_small) TTF_SetFontSize(g->font_small, g->base_font_small_size * rs);
-        }
+    float fs = gui_font_px_ratio(g);
+    g->dpi_scale = fs;
+    if (fabsf(fs - g->font_scale) > 0.001f) {
+        g->font_scale = fs;
+        if (g->font) TTF_SetFontSize(g->font, gui_font_raster_size(g->base_font_size, fs));
+        if (g->font_bold) TTF_SetFontSize(g->font_bold, gui_font_raster_size(g->base_font_bold_size, fs));
+        if (g->font_small) TTF_SetFontSize(g->font_small, gui_font_raster_size(g->base_font_small_size, fs));
         g->layout_dirty = true;
         changed = true;
     }
@@ -126,20 +137,18 @@ void gui_on_display_changed(Gui *g)
 
 static void gui_logical_size(Gui *g, int *w, int *h)
 {
-    int pw = 0, ph = 0;
+    int sw = 0, sh = 0;
     if (!g || !g->window) {
         if (w) *w = 0;
         if (h) *h = 0;
         return;
     }
-    SDL_GetWindowSize(g->window, &pw, &ph);
-    float s = gui_content_scale(g);
-    int lw = (int)lroundf((float)pw / s);
-    int lh = (int)lroundf((float)ph / s);
-    if (lw < 1) lw = 1;
-    if (lh < 1) lh = 1;
-    if (w) *w = lw;
-    if (h) *h = lh;
+    /* Window coordinates already carry the display's content scale. */
+    SDL_GetWindowSize(g->window, &sw, &sh);
+    if (sw < 1) sw = 1;
+    if (sh < 1) sh = 1;
+    if (w) *w = sw;
+    if (h) *h = sh;
 }
 
 void gui_get_text_size(Gui *g, TTF_Font *font, const char *text, int *w, int *h)
@@ -165,7 +174,14 @@ void gui_draw_text(Gui *g, TTF_Font *font, const char *text, SDL_Rect r, SDL_Col
     SDL_Texture *t = SDL_CreateTextureFromSurface(g->renderer, s);
     if (t) {
         float fs = g->font_scale > 0.0f ? g->font_scale : 1.0f;
-        SDL_FRect dst = { (float)x, (float)y, (float)s->w / fs, (float)s->h / fs };
+        /* Snap both edges of the text to whole output pixels so the glyph
+         * texture is blitted 1:1 instead of being resampled (which blurs and
+         * crams letters) at fractional display scales. */
+        float x0 = roundf((float)x * fs) / fs;
+        float y0 = roundf((float)y * fs) / fs;
+        float x1 = roundf(((float)x + (float)s->w / fs) * fs) / fs;
+        float y1 = roundf(((float)y + (float)s->h / fs) * fs) / fs;
+        SDL_FRect dst = { x0, y0, x1 - x0, y1 - y0 };
         SDL_RenderTexture(g->renderer, t, NULL, &dst);
         SDL_DestroyTexture(t);
     }

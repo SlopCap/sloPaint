@@ -236,6 +236,12 @@ struct PaintApp {
     int text_len;
     int text_cursor;
     Uint64 text_blink_ms;
+    char *text_undo_buf[128];
+    int text_undo_len[128], text_undo_cur[128];
+    int text_undo_n;
+    char *text_redo_buf[128];
+    int text_redo_len[128], text_redo_cur[128];
+    int text_redo_n;
     TTF_Font *text_font;
     int text_font_size;
     char text_font_path[1024];
@@ -384,16 +390,28 @@ static void scan_fonts_dir(const char *dir)
         const char *dot = strrchr(ent->d_name, '.');
         if (!dot) continue;
         if (SDL_strcasecmp(dot, ".ttf") != 0 && SDL_strcasecmp(dot, ".otf") != 0) continue;
-        int nl = (int)(dot - ent->d_name);
-        if (nl > 127) nl = 127;
+        /* Prefer the font's own family name. File stems like "DejaVuSans" or
+         * "NotoSansMono" run the words together, which reads as cramped text
+         * in the font menu; the family name is properly spaced. */
         char fam[128];
-        int fl = 0;
-        for (int i = 0; i < nl && fl < 127; i++) {
-            if (ent->d_name[i] == '-' || ent->d_name[i] == '_') break;
-            fam[fl++] = ent->d_name[i];
+        fam[0] = '\0';
+        TTF_Font *probe = TTF_OpenFont(path, 10.0f);
+        if (probe) {
+            const char *family = TTF_GetFontFamilyName(probe);
+            if (family && family[0]) SDL_strlcpy(fam, family, sizeof fam);
+            TTF_CloseFont(probe);
         }
-        fam[fl] = '\0';
-        if (fl == 0) continue;
+        if (fam[0] == '\0') {
+            int nl = (int)(dot - ent->d_name);
+            if (nl > 127) nl = 127;
+            int fl = 0;
+            for (int i = 0; i < nl && fl < 127; i++) {
+                if (ent->d_name[i] == '-' || ent->d_name[i] == '_') break;
+                fam[fl++] = ent->d_name[i];
+            }
+            fam[fl] = '\0';
+        }
+        if (fam[0] == '\0') continue;
         bool dup = false;
         for (int i = 0; i < g_font_count; i++)
             if (SDL_strcasecmp(g_fonts[i].name, fam) == 0) { dup = true; break; }
@@ -431,10 +449,10 @@ static void scan_fonts(void)
     }
     qsort(g_fonts, g_font_count, sizeof g_fonts[0], font_cmp);
     static const char *pref[] = {
-        "DejaVuSans", "DejaVuSerif", "DejaVuSansMono", "LiberationSans",
-        "LiberationSerif", "LiberationMono", "NotoSans", "NotoSerif",
-        "NotoSansMono", "FreeSans", "FreeSerif", "FreeMono", "Ubuntu",
-        "Cantarell", "Roboto", "Lato", "OpenSans", "Hack", "JetBrainsMono",
+        "DejaVu Sans Mono", "DejaVu Sans", "DejaVu Serif", "Liberation Sans",
+        "Liberation Serif", "Liberation Mono", "Noto Sans Mono", "Noto Sans",
+        "Noto Serif", "Free Sans", "Free Serif", "Free Mono", "Ubuntu",
+        "Cantarell", "Roboto", "Lato", "Open Sans", "Hack", "JetBrains Mono",
         "Arimo", "Tinos", "Cousine", NULL
     };
     int total = g_font_count;
@@ -2468,6 +2486,87 @@ static void text_blink_reset(PaintApp *a)
     a->text_blink_ms = SDL_GetTicks();
 }
 
+#define TEXT_HISTORY_MAX 128
+
+static void text_history_reset(PaintApp *a)
+{
+    for (int i = 0; i < a->text_undo_n; i++) SDL_free(a->text_undo_buf[i]);
+    for (int i = 0; i < a->text_redo_n; i++) SDL_free(a->text_redo_buf[i]);
+    a->text_undo_n = 0;
+    a->text_redo_n = 0;
+}
+
+/* Remember the current buffer before it is modified. */
+static void text_history_push(PaintApp *a)
+{
+    if (a->text_undo_n == TEXT_HISTORY_MAX) {
+        SDL_free(a->text_undo_buf[0]);
+        memmove(a->text_undo_buf, a->text_undo_buf + 1, sizeof(char *) * (TEXT_HISTORY_MAX - 1));
+        memmove(a->text_undo_len, a->text_undo_len + 1, sizeof(int) * (TEXT_HISTORY_MAX - 1));
+        memmove(a->text_undo_cur, a->text_undo_cur + 1, sizeof(int) * (TEXT_HISTORY_MAX - 1));
+        a->text_undo_n--;
+    }
+    char *copy = SDL_strdup(a->text_buf);
+    if (!copy) return;
+    a->text_undo_buf[a->text_undo_n] = copy;
+    a->text_undo_len[a->text_undo_n] = a->text_len;
+    a->text_undo_cur[a->text_undo_n] = a->text_cursor;
+    a->text_undo_n++;
+    for (int i = 0; i < a->text_redo_n; i++) SDL_free(a->text_redo_buf[i]);
+    a->text_redo_n = 0;
+}
+
+static void text_restore(PaintApp *a, const char *buf, int len, int cur)
+{
+    int n = len < (int)sizeof(a->text_buf) - 1 ? len : (int)sizeof(a->text_buf) - 1;
+    memcpy(a->text_buf, buf, (size_t)n);
+    a->text_buf[n] = '\0';
+    a->text_len = n;
+    a->text_cursor = cur <= n ? cur : n;
+    a->text_cursor = a->text_cursor < 0 ? 0 : a->text_cursor;
+    text_blink_reset(a);
+}
+
+static void text_undo_step(PaintApp *a)
+{
+    if (a->text_undo_n <= 0) return;
+    if (a->text_redo_n < TEXT_HISTORY_MAX) {
+        char *copy = SDL_strdup(a->text_buf);
+        if (copy) {
+            a->text_redo_buf[a->text_redo_n] = copy;
+            a->text_redo_len[a->text_redo_n] = a->text_len;
+            a->text_redo_cur[a->text_redo_n] = a->text_cursor;
+            a->text_redo_n++;
+        }
+    }
+    a->text_undo_n--;
+    char *buf = a->text_undo_buf[a->text_undo_n];
+    int len = a->text_undo_len[a->text_undo_n];
+    int cur = a->text_undo_cur[a->text_undo_n];
+    text_restore(a, buf, len, cur);
+    SDL_free(buf);
+}
+
+static void text_redo_step(PaintApp *a)
+{
+    if (a->text_redo_n <= 0) return;
+    if (a->text_undo_n < TEXT_HISTORY_MAX) {
+        char *copy = SDL_strdup(a->text_buf);
+        if (copy) {
+            a->text_undo_buf[a->text_undo_n] = copy;
+            a->text_undo_len[a->text_undo_n] = a->text_len;
+            a->text_undo_cur[a->text_undo_n] = a->text_cursor;
+            a->text_undo_n++;
+        }
+    }
+    a->text_redo_n--;
+    char *buf = a->text_redo_buf[a->text_redo_n];
+    int len = a->text_redo_len[a->text_redo_n];
+    int cur = a->text_redo_cur[a->text_redo_n];
+    text_restore(a, buf, len, cur);
+    SDL_free(buf);
+}
+
 static void text_commit(PaintApp *a)
 {
     if (!a->text_active) return;
@@ -2480,12 +2579,14 @@ static void text_commit(PaintApp *a)
     a->text_len = 0;
     a->text_cursor = 0;
     a->text_buf[0] = '\0';
+    text_history_reset(a);
     SDL_StopTextInput(a->window);
 }
 
 static void text_start(PaintApp *a, int x, int y)
 {
     text_commit(a);
+    text_history_reset(a);
     a->text_active = true;
     a->tx = x;
     a->ty = y;
@@ -2503,6 +2604,7 @@ static void text_insert(PaintApp *a, const char *txt)
     if (a->text_len + n >= (int)sizeof(a->text_buf))
         n = (int)sizeof(a->text_buf) - 1 - a->text_len;
     if (n <= 0) return;
+    text_history_push(a);
     memmove(a->text_buf + a->text_cursor + n, a->text_buf + a->text_cursor,
             (size_t)(a->text_len - a->text_cursor) + 1);
     memcpy(a->text_buf + a->text_cursor, txt, (size_t)n);
@@ -2514,6 +2616,7 @@ static void text_insert(PaintApp *a, const char *txt)
 static void text_backspace(PaintApp *a)
 {
     if (a->text_cursor <= 0) return;
+    text_history_push(a);
     int i = a->text_cursor - 1;
     while (i > 0 && ((unsigned char)a->text_buf[i] & 0xC0) == 0x80) i--;
     int n = a->text_cursor - i;
@@ -2527,6 +2630,7 @@ static void text_backspace(PaintApp *a)
 static void text_delete(PaintApp *a)
 {
     if (a->text_cursor >= a->text_len) return;
+    text_history_push(a);
     int j = a->text_cursor + 1;
     while (j < a->text_len && ((unsigned char)a->text_buf[j] & 0xC0) == 0x80) j++;
     int n = j - a->text_cursor;
@@ -2902,6 +3006,11 @@ static bool canvas_event(Widget *w, Gui *g, const SDL_Event *e)
 
         if (a->tool == TOOL_TEXT) {
             if (right) { text_commit(a); return true; }
+            /* Text can only be started on the drawable canvas. */
+            if (cx < 0 || cy < 0 || cx >= a->cw || cy >= a->ch) {
+                text_commit(a);
+                return true;
+            }
             text_start(a, cx, cy);
             return true;
         }
@@ -3234,6 +3343,10 @@ static void canvas_render(Widget *w, Gui *g, SDL_Rect clip)
     }
 
     if (a->text_active && a->text_font) {
+        /* Live text preview stays inside the drawable canvas. */
+        SDL_Rect tclip;
+        SDL_GetRectIntersection(&vp, &cb, &tclip);
+        SDL_SetRenderClipRect(a->ren, &tclip);
         text_draw(a, false, vp);
         if ((SDL_GetTicks() - a->text_blink_ms) % 1000 < 500) {
             int line = 0, ls = 0;
@@ -3250,6 +3363,7 @@ static void canvas_render(Widget *w, Gui *g, SDL_Rect clip)
             SDL_FRect cr = { sx, sy, 2, (float)fh * a->scale };
             SDL_RenderFillRect(a->ren, &cr);
         }
+        SDL_SetRenderClipRect(a->ren, &vp);
     }
 
     /* Keep the selection outline and its handles inside the drawable canvas,
@@ -4258,6 +4372,9 @@ static void register_font_data(PaintApp *a, const char *filename,
     probe.len = (size_t)len;
     TTF_Font *test = open_font_entry(&probe, (float)a->text_size);
     if (!test) return;
+    /* Show the font's spaced family name instead of the file stem. */
+    const char *family = TTF_GetFontFamilyName(test);
+    if (family && family[0]) SDL_strlcpy(name, family, sizeof name);
     TTF_CloseFont(test);
 
     int idx = -1;
@@ -5165,8 +5282,9 @@ static void build_ui(PaintApp *a)
             SDL_strlcpy(nm, base, sizeof nm);
             char *dot = strrchr(nm, '.');
             if (dot) *dot = '\0';
+            const char *family = a->text_font ? TTF_GetFontFamilyName(a->text_font) : NULL;
             SDL_free(a->font_btn->text);
-            a->font_btn->text = SDL_strdup(nm);
+            a->font_btn->text = SDL_strdup((family && family[0]) ? family : nm);
         }
         widget_add((Widget *)text_opts, (Widget *)a->font_btn);
         if (g_font_count > 0) {
@@ -5417,6 +5535,7 @@ void paint_destroy(PaintApp *a)
     SDL_free(a->undo);
     SDL_free(a->redo);
     if (a->text_font) TTF_CloseFont(a->text_font);
+    text_history_reset(a);
     if (g_pending.m) { SDL_DestroyMutex(g_pending.m); g_pending.m = NULL; }
     if (a->dlg_resize) widget_destroy((Widget *)a->dlg_resize);
     if (a->dlg_colors) widget_destroy((Widget *)a->dlg_colors);
@@ -5443,6 +5562,13 @@ static void handle_global_key(PaintApp *a, const SDL_Event *e)
     Uint16 mod = e->key.mod;
 
     if (a->text_active) {
+        bool tctrl = (mod & SDL_KMOD_CTRL) != 0;
+        bool tshift = (mod & SDL_KMOD_SHIFT) != 0;
+        if (tctrl && (k == SDLK_Z || k == SDLK_Y)) {
+            if (k == SDLK_Y || tshift) text_redo_step(a);
+            else text_undo_step(a);
+            return;
+        }
         if (k == SDLK_BACKSPACE) { text_backspace(a); return; }
         if (k == SDLK_DELETE) { text_delete(a); return; }
         if (k == SDLK_LEFT) {
@@ -5577,6 +5703,21 @@ void paint_on_event(PaintApp *a, const SDL_Event *e)
     if (e->type == SDL_EVENT_KEY_DOWN) {
         handle_global_key(a, e);
         return;
+    }
+    /* Wheel over the closed font dropdown cycles through the available fonts. */
+    if (e->type == SDL_EVENT_MOUSE_WHEEL && e->wheel.y != 0.0f &&
+        a->font_btn && a->font_btn->base.visible && g_font_count > 0 &&
+        !gui_get_dialog(g) && !gui_get_modal(g)) {
+        SDL_Rect br = a->font_btn->base.rect;
+        float mx = g->mouse_x, my = g->mouse_y;
+        if (mx >= br.x && mx < br.x + br.w && my >= br.y && my < br.y + br.h) {
+            int dir = e->wheel.y > 0.0f ? -1 : 1;
+            int idx = a->text_font_idx;
+            if (idx < 0 || idx >= g_font_count) idx = dir > 0 ? 0 : g_font_count - 1;
+            else idx = (idx + dir + g_font_count) % g_font_count;
+            set_text_font(a, idx);
+            return;
+        }
     }
     if (e->type == SDL_EVENT_TEXT_INPUT && a->text_active && !gui_get_dialog(g) &&
         !gui_get_modal(g) && !gui_get_focus(g)) {

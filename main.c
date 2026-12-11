@@ -82,15 +82,10 @@ static bool app_init(int argc, char **argv)
         return false;
     }
 
+    /* Window coordinates already include the display's content scale; SDL
+     * allocates a matching high-density back buffer for us. */
     int window_w = 1280;
     int window_h = 720;
-#ifndef __EMSCRIPTEN__
-    float content_scale = 1.0f;
-    float s = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
-    if (s > 0.0f) content_scale = s;
-    window_w = (int)(1280.0f * content_scale + 0.5f);
-    window_h = (int)(720.0f * content_scale + 0.5f);
-#endif
 #ifdef __EMSCRIPTEN__
     Uint64 window_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FILL_DOCUMENT;
 #else
